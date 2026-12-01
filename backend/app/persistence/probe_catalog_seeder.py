@@ -112,12 +112,7 @@ class ProbeCatalogSeeder:
             legacy_fields=LEGACY_REASONING_CHECK_FIELDS,
         )
         self._apply_default_model_revert_migration(session)
-        self._apply_profile_field_migration(
-            session,
-            key=DEFAULT_QUALITY_MARKER_NEUTRAL_MIGRATION_KEY,
-            profile_id="quality-marker",
-            legacy_fields=LEGACY_QUALITY_MARKER_PASSPHRASE_FIELDS,
-        )
+        self._apply_quality_marker_neutral_migration(session)
         self._backfill_duration_estimates(session)
         self._migrate_current_egress_targets(session)
 
@@ -161,6 +156,28 @@ class ProbeCatalogSeeder:
                 profile.model = str(values["model"])
                 profile.updated_at = utc_now()
         self._mark_migration(session, DEFAULT_PROFILES_MODEL_REVERT_MIGRATION_KEY)
+
+    def _apply_quality_marker_neutral_migration(self, session: Session) -> None:
+        """Swap the passphrase marker for the neutral one.
+
+        Prompt and marker move together so a customised prompt never ends up
+        checked against a marker it does not ask for.
+        """
+
+        key = DEFAULT_QUALITY_MARKER_NEUTRAL_MIGRATION_KEY
+        if self._migration_applied(session, key):
+            return
+        legacy = LEGACY_QUALITY_MARKER_PASSPHRASE_FIELDS
+        defaults = self._profile_defaults("quality-marker")
+        profile = session.get(ProbeProfile, "quality-marker")
+        if profile is not None and all(
+            getattr(profile, field) == legacy[field] for field in ("prompt", "expected_text")
+        ):
+            for field, legacy_value in legacy.items():
+                if getattr(profile, field) == legacy_value:
+                    setattr(profile, field, defaults[field])
+            profile.updated_at = utc_now()
+        self._mark_migration(session, key)
 
     def _apply_profile_field_migration(
         self,
