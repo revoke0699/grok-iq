@@ -695,6 +695,10 @@ class RegisterIntegrationService:
             return "pending"
         if any(self._register_run_insufficient(run) for run in leaves):
             return "insufficient"
+        failed = [run for run in leaves if not self._register_run_passed(run)]
+        if failed and not any(self._register_run_anomalous(run) for run in failed):
+            # Request errors such as quota exhaustion say nothing about quality.
+            return "insufficient"
         if all(self._register_run_passed(run) for run in leaves):
             return "passed"
         return "failed"
@@ -717,6 +721,10 @@ class RegisterIntegrationService:
         if sample_count is not None and int(sample_count) <= 0:
             return True
         return False
+
+    @classmethod
+    def _register_run_anomalous(cls, run: dict[str, Any]) -> bool:
+        return int(cls._register_run_summary(run).get("anomaly_count") or 0) > 0
 
     @classmethod
     def _register_run_passed(cls, run: dict[str, Any]) -> bool:

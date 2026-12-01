@@ -241,19 +241,76 @@ def test_default_profiles_revert_from_grok_4_7_once_and_keep_custom_model(
     repository.seed_defaults()
 
     profiles = {profile["id"]: profile for profile in repository.list_profiles()}
-    assert all(values["model"] == "grok-4.5" for values in DEFAULT_PROFILES)
-    assert profiles["quality-marker"]["model"] == "grok-4.5"
+    assert all(
+        values["model"] == ("grok-4.7" if values["id"] == "quality-marker" else "grok-4.5")
+        for values in DEFAULT_PROFILES
+    )
+    assert profiles["quality-marker"]["model"] == "grok-4.7"
     assert profiles["reasoning-check"]["model"] == "grok-4.5"
     assert profiles["html-preview"]["model"] == "grok-composer-2.5-fast"
-    assert all(profile["model"] != "grok-4.7" for profile in profiles.values())
+    assert all(
+        profile["model"] != "grok-4.7"
+        for profile in profiles.values()
+        if profile["id"] != "quality-marker"
+    )
     with database.session() as session:
         assert session.get(ProbeProfile, "quality-marker").updated_at > stale
         assert session.get(ProbeProfile, "html-preview").updated_at == stale
 
-    repository.update_profile("quality-marker", {"model": "grok-4.7"})
+    repository.update_profile("quality-marker", {"model": "grok-4.6"})
     repository.seed_defaults()
 
-    assert repository.get_profile("quality-marker")["model"] == "grok-4.7"
+    assert repository.get_profile("quality-marker")["model"] == "grok-4.6"
+
+
+def test_quality_marker_passphrase_migrates_to_neutral_marker_once(tmp_path: Path):
+    database = Database(tmp_path / "grokiq.db")
+    database.initialize()
+    legacy = {
+        "model": "grok-4.5",
+        "prompt": "先用三点总结为什么天空呈蓝色，最后一行只输出“探针校验通过”。",
+        "expected_text": "探针校验通过",
+        "expected_output": "最后一行应包含 **探针校验通过**。",
+    }
+    with database.transaction() as session:
+        for values in DEFAULT_PROFILES:
+            override = legacy if values["id"] == "quality-marker" else {}
+            session.add(ProbeProfile(**(values | override)))
+
+    repository = ProbeRepository(database)
+    repository.seed_defaults()
+
+    profile = repository.get_profile("quality-marker")
+    assert profile["model"] == "grok-4.7"
+    assert profile["expected_text"] == "回答结束"
+    assert "探针校验通过" not in profile["prompt"]
+
+    repository.update_profile("quality-marker", legacy)
+    repository.seed_defaults()
+
+    assert repository.get_profile("quality-marker")["expected_text"] == "探针校验通过"
+
+
+def test_quality_marker_migration_keeps_marker_of_customised_prompt(tmp_path: Path):
+    database = Database(tmp_path / "grokiq.db")
+    database.initialize()
+    custom_prompt = "先用三点总结为什么海水是咸的，最后一行只输出“探针校验通过”。"
+    with database.transaction() as session:
+        for values in DEFAULT_PROFILES:
+            override = (
+                {"model": "grok-4.5", "prompt": custom_prompt, "expected_text": "探针校验通过"}
+                if values["id"] == "quality-marker"
+                else {}
+            )
+            session.add(ProbeProfile(**(values | override)))
+
+    repository = ProbeRepository(database)
+    repository.seed_defaults()
+
+    profile = repository.get_profile("quality-marker")
+    assert profile["prompt"] == custom_prompt
+    assert profile["expected_text"] == "探针校验通过"
+    assert profile["model"] == "grok-4.5"
 
 
 def test_profile_input_follows_upstream_output_limit_by_default():
