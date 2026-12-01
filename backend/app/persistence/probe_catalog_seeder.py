@@ -20,6 +20,7 @@ from .seeds import DEFAULT_PROFILES
 DEFAULT_PROFILES_UNLIMITED_MIGRATION_KEY = "default_probe_profiles_follow_upstream_v1"
 DEFAULT_PROFILES_EXPECTED_OUTPUT_MIGRATION_KEY = "default_probe_profiles_expected_output_v1"
 DEFAULT_QUALITY_MARKER_MIGRATION_KEY = "default_probe_profiles_quality_marker_cn_v1"
+DEFAULT_QUALITY_MARKER_NEUTRAL_MIGRATION_KEY = "default_probe_profiles_quality_marker_neutral_v1"
 DEFAULT_HTML_PREVIEW_MIGRATION_KEY = "default_probe_profiles_html_preview_pelican_v1"
 DEFAULT_HTML_PREVIEW_MARKER_MIGRATION_KEY = "default_probe_profiles_html_preview_svg_marker_v1"
 DEFAULT_REASONING_CHECK_MIGRATION_KEY = "default_probe_profiles_reasoning_check_hidden_answer_v1"
@@ -34,6 +35,14 @@ LEGACY_QUALITY_MARKER_FIELDS = {
     "prompt": "先用三点总结为什么天空呈蓝色，最后一行只输出 QUALITY_OK。",
     "expected_text": "QUALITY_OK",
     "expected_output": "最后一行应包含 `QUALITY_OK`。",
+}
+# Models often refuse to echo a marker that reads like a verification
+# passphrase, which failed healthy accounts on both grok-4.5 and grok-4.7.
+LEGACY_QUALITY_MARKER_PASSPHRASE_FIELDS = {
+    "model": "grok-4.5",
+    "prompt": "先用三点总结为什么天空呈蓝色，最后一行只输出“探针校验通过”。",
+    "expected_text": "探针校验通过",
+    "expected_output": "最后一行应包含 **探针校验通过**。",
 }
 # The DOCTYPE marker failed on the lowercase ``<!doctype html>`` many models
 # emit and on pure-SVG answers such as the profile's own reference output.
@@ -103,6 +112,12 @@ class ProbeCatalogSeeder:
             legacy_fields=LEGACY_REASONING_CHECK_FIELDS,
         )
         self._apply_default_model_revert_migration(session)
+        self._apply_profile_field_migration(
+            session,
+            key=DEFAULT_QUALITY_MARKER_NEUTRAL_MIGRATION_KEY,
+            profile_id="quality-marker",
+            legacy_fields=LEGACY_QUALITY_MARKER_PASSPHRASE_FIELDS,
+        )
         self._backfill_duration_estimates(session)
         self._migrate_current_egress_targets(session)
 
