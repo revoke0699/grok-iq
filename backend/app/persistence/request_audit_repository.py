@@ -117,6 +117,7 @@ class RequestAuditRepository:
             "risk_level",
             "risk_reasons",
             "raw",
+            "conversation_id",
             "created_at",
             "fetched_at",
         }
@@ -533,14 +534,27 @@ class RequestAuditRepository:
         end: datetime,
         *,
         account_ids: Iterable[int] | None = None,
+        conversation_ids: Iterable[str] | None = None,
     ) -> list[dict[str, Any]]:
+        """Rows in the range; with both filters, rows matching either one."""
+
         stmt = _audit_record_query().where(
             RequestAuditRecord.created_at >= start,
             RequestAuditRecord.created_at < end,
         )
         id_values = _positive_account_ids(account_ids)
+        conversation_values = sorted(
+            {str(value) for value in (conversation_ids or ()) if value}
+        )
+        filters = []
         if id_values:
-            stmt = stmt.where(RequestAuditRecord.account_id.in_(id_values))
+            filters.append(RequestAuditRecord.account_id.in_(id_values))
+        if conversation_values:
+            filters.append(
+                RequestAuditRecord.conversation_id.in_(conversation_values)
+            )
+        if filters:
+            stmt = stmt.where(or_(*filters))
         with self.database.session() as session:
             values = session.scalars(
                 stmt.order_by(

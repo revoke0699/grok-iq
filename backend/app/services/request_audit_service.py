@@ -45,6 +45,22 @@ REQUEST_AUDIT_MAX_PAGES = 200
 REQUEST_AUDIT_SCAN_CRON = "*/5 * * * *"
 REQUEST_AUDIT_WINDOW_PRESETS = frozenset({"today", "1h", "3h", "6h", "24h", "7d", "30d"})
 REQUEST_AUDIT_ACTIVITY_MINUTES = 5
+# An account that takes over a conversation started on another account often
+# returns zero reasoning for its first requests there regardless of account
+# quality, so those rows are not counted toward the reasoning-zero streak.
+REASONING_HANDOFF_GRACE_REQUESTS = 5
+# Zero reasoning seen on this many accounts inside one conversation is treated
+# as a property of that conversation rather than of each account.
+REASONING_CONVERSATION_ACCOUNT_LIMIT = 3
+REASONING_HANDOFF_REASON = (
+    "账号中途接手已有对话的前 "
+    f"{REASONING_HANDOFF_GRACE_REQUESTS} 次请求思考输出为 0，仅观察，不计入连续次数"
+)
+REASONING_CONVERSATION_REASON = (
+    "同一对话在 "
+    f"{REASONING_CONVERSATION_ACCOUNT_LIMIT} 个及以上账号上思考输出为 0，"
+    "判为对话问题，仅观察，不计入账号连续次数"
+)
 REQUEST_AUDIT_ACCOUNT_CACHE_SECONDS = 120
 REQUEST_AUDIT_MEDIA_BACKFILL_KEY = "request_audit_media_input_projection_v1"
 REQUEST_AUDIT_MEDIA_BACKFILL_MAX_PAGES = 10
@@ -60,6 +76,7 @@ class AuditRiskEvaluation:
     reasoning_mode: str = ""
     reasoning_min_count: int = 0
     reasoning_streak: int = 0
+    reasoning_excused: str = ""
     reasoning_detected: bool = False
 
 
@@ -1006,6 +1023,10 @@ class RequestAuditService:
                     and evaluation.reasoning_streak < evaluation.reasoning_min_count
                 ):
                     continue
+                if rule.audit_action_mode == "tps_only" and evaluation.reasoning_excused:
+                    # A zero-reasoning reply is emitted in one burst, so its
+                    # TPS is the same artifact the exemption already covers.
+                    continue
                 rows_by_rule[rule.id].append((row, evaluation))
 
             matched: list[dict[str, Any]] = []
@@ -1613,6 +1634,7 @@ class RequestAuditService:
             "risk_level": risk_level,
             "risk_reasons": reasons,
             "raw": raw,
+            "conversation_id": str(item.get("conversationId") or "").strip()[:128],
             "created_at": created_at,
             "fetched_at": utc_now(),
         }
@@ -1839,6 +1861,18 @@ class RequestAuditService:
                 window["end"],
                 account_ids=account_ids,
             )
+            # Conversation-level guards need every account of the conversations
+            # these accounts took part in, not only the accounts on this page.
+            conversation_ids = {
+                str(item.get("conversation_id") or "") for item in context_items
+            } - {""}
+            if conversation_ids:
+                context_items = self.repository.records_for_range(
+                    window["start"],
+                    window["end"],
+                    account_ids=account_ids,
+                    conversation_ids=conversation_ids,
+                )
         else:
             context_items = []
         seen = {str(item.get("upstream_id") or "") for item in context_items}
@@ -2599,8 +2633,16 @@ class RequestAuditService:
     def _audit_risk_evaluations(
         self,
         records: list[dict[str, Any]],
+        *,
+        _shared_conversations: frozenset[str] = frozenset(),
     ) -> dict[str, AuditRiskEvaluation]:
         """Classify rows once, then promote repeated required reasoning gaps.
+
+        Rows that carry a conversation identifier get two extra guards, both
+        observational only: the first requests of an account that takes over
+        another account's conversation, and every zero row of a conversation
+        that shows zero reasoning on several accounts. Rows without a
+        conversation identifier keep the plain per-account behaviour.
 
         A single explicitly reported zero remains an observation. Only a
         consecutive sequence for the same account, upstream model and request
@@ -2613,6 +2655,9 @@ class RequestAuditService:
         thresholds = self._rule_thresholds()
         result: dict[str, AuditRiskEvaluation] = {}
         streaks: dict[tuple[int, str, str], int] = defaultdict(int)
+        conversation_first_account: dict[str, int] = {}
+        conversation_account_requests: dict[tuple[str, int], int] = defaultdict(int)
+        conversation_zero_accounts: dict[str, set[int]] = defaultdict(set)
         reasoning_rule_active = bool(
             thresholds.request_audit_risk_enabled
             and risk_rule_enabled("reasoning_zero", thresholds)
@@ -2668,7 +2713,37 @@ class RequestAuditService:
             has_media = media_input_blocks_reasoning_action(
                 _int_or_zero(row.get("media_input_images"))
             )
-            if policy.mode != "required" or has_media:
+            conversation_id = str(row.get("conversation_id") or "").strip()
+            excused = ""
+            if conversation_id and account_id is not None:
+                # Any row places the account in the conversation, including
+                # failed or short replies that carry no reasoning evidence.
+                conversation_first_account.setdefault(conversation_id, account_id)
+            if (
+                conversation_id
+                and applicable
+                and policy.mode == "required"
+                and not has_media
+            ):
+                first_account = conversation_first_account[conversation_id]
+                position_key = (conversation_id, account_id or 0)
+                conversation_account_requests[position_key] += 1
+                if reasoning_detected:
+                    if conversation_id in _shared_conversations:
+                        excused = "conversation"
+                    elif (
+                        first_account != account_id
+                        and conversation_account_requests[position_key]
+                        <= REASONING_HANDOFF_GRACE_REQUESTS
+                    ):
+                        excused = "handoff"
+                    else:
+                        conversation_zero_accounts[conversation_id].add(
+                            account_id or 0
+                        )
+            if excused:
+                evaluation = replace(evaluation, reasoning_excused=excused)
+            elif policy.mode != "required" or has_media:
                 streaks[group_key] = 0
             elif not applicable:
                 # Failed, short or unreported rows carry no reasoning evidence
@@ -2683,7 +2758,11 @@ class RequestAuditService:
                 evaluation = replace(evaluation, reasoning_streak=streak)
 
             if reasoning_detected:
-                if (
+                if excused == "conversation":
+                    reason = REASONING_CONVERSATION_REASON
+                elif excused:
+                    reason = REASONING_HANDOFF_REASON
+                elif (
                     classification.rule_id == "reasoning_zero"
                     and classification.reasons
                 ):
@@ -2704,7 +2783,13 @@ class RequestAuditService:
                     classification = replace(
                         classification,
                         name="watch",
-                        severity=3 if policy.mode == "required" and not has_media else 1,
+                        severity=(
+                            3
+                            if policy.mode == "required"
+                            and not has_media
+                            and not excused
+                            else 1
+                        ),
                         anomalous=True,
                         hard=False,
                         rule_id="reasoning_zero",
@@ -2723,6 +2808,7 @@ class RequestAuditService:
                     policy.mode == "required"
                     and streak >= policy.min_count
                     and not has_media
+                    and not excused
                 ):
                     promoted_reason = (
                         "同账号、上游模型和请求类型的思考输出连续为 0 "
@@ -2764,6 +2850,15 @@ class RequestAuditService:
                     reasoning_detected=True,
                 )
             result[row_key] = evaluation
+        shared_conversations = {
+            conversation_id
+            for conversation_id, accounts in conversation_zero_accounts.items()
+            if len(accounts) >= REASONING_CONVERSATION_ACCOUNT_LIMIT
+        }
+        if shared_conversations and not _shared_conversations:
+            return self._audit_risk_evaluations(
+                records, _shared_conversations=frozenset(shared_conversations)
+            )
         return result
 
     def _evaluation_for(

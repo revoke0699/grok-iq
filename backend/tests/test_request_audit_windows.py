@@ -248,3 +248,214 @@ def test_healthy_grok_4_7_traffic_does_not_force_busy_scan():
 
     repository.records_for_range.return_value = [_tps_row(180, "Build/grok-4.5")]
     assert service._activity_payload()["level"] == "busy"
+
+
+def _conversation_rows(
+    sequence: list[tuple[int, str, int]],
+) -> list[dict[str, object]]:
+    """Rows from (account_id, conversation_id, reasoning_tokens) triples."""
+
+    now = utc_now()
+    return [
+        {
+            "upstream_id": str(index),
+            "account_id": account_id,
+            "conversation_id": conversation_id,
+            "status_code": 200,
+            "output_tokens": 155,
+            "reasoning_tokens": reasoning_tokens,
+            "reasoning_tokens_reported": True,
+            "first_token_ms": 100,
+            "duration_ms": 4000,
+            "tps": 40,
+            "model_upstream_model": "Build/grok-4.7",
+            "model_public_id": "grok-4.7",
+            "operation": "responses",
+            "media_input_images": 0,
+            "created_at": now + timedelta(seconds=index),
+        }
+        for index, (account_id, conversation_id, reasoning_tokens) in enumerate(
+            sequence, start=1
+        )
+    ]
+
+
+def _audit_service() -> RequestAuditService:
+    return RequestAuditService(
+        settings=Settings(_env_file=None),
+        client=MagicMock(),
+        repository=MagicMock(),
+    )
+
+
+def _disable_account_ids(
+    service: RequestAuditService, records: list[dict[str, object]]
+) -> list[object]:
+    evaluations = service._audit_risk_evaluations(records)
+    return [
+        item.get("account_id")
+        for item in service._pre_disable_candidates(records, evaluations=evaluations)
+    ]
+
+
+def test_handoff_account_first_requests_do_not_count_as_reasoning_zero():
+    service = _audit_service()
+    grace = [(8, "conv-a", 0)] * 5
+    records = _conversation_rows([(7, "conv-a", 300), *grace])
+
+    evaluations = service._audit_risk_evaluations(records)
+
+    latest = evaluations["6"]
+    assert latest.reasoning_excused == "handoff"
+    assert latest.reasoning_streak == 0
+    assert latest.reasoning_detected is True
+    assert latest.classification.name == "watch"
+    assert _disable_account_ids(service, records) == []
+
+
+def test_handoff_account_still_isolated_after_grace_requests():
+    service = _audit_service()
+    records = _conversation_rows(
+        [(7, "conv-a", 300), *([(8, "conv-a", 0)] * 7)]
+    )
+
+    evaluations = service._audit_risk_evaluations(records)
+
+    assert evaluations["6"].reasoning_streak == 0
+    assert evaluations["7"].reasoning_streak == 1
+    assert evaluations["8"].reasoning_streak == 2
+    assert evaluations["8"].classification.name == "high"
+    assert _disable_account_ids(service, records) == [8]
+
+
+def test_first_account_of_conversation_keeps_strict_rule():
+    service = _audit_service()
+    records = _conversation_rows([(7, "conv-a", 0), (7, "conv-a", 0)])
+
+    assert _disable_account_ids(service, records) == [7]
+
+
+def test_rows_without_conversation_id_keep_strict_rule():
+    service = _audit_service()
+    records = _conversation_rows([(7, "", 300), (8, "", 0), (8, "", 0)])
+
+    assert _disable_account_ids(service, records) == [8]
+
+
+def test_zero_reasoning_across_accounts_in_one_conversation_is_not_isolated():
+    service = _audit_service()
+    # Each account opens the conversation's zero run past the handoff grace.
+    sequence: list[tuple[int, str, int]] = []
+    for account_id in (7, 8, 9):
+        sequence.extend([(account_id, "conv-bad", 0)] * 8)
+    records = _conversation_rows(sequence)
+
+    evaluations = service._audit_risk_evaluations(records)
+
+    assert {value.reasoning_excused for value in evaluations.values()} == {
+        "conversation"
+    }
+    assert all(value.classification.name != "high" for value in evaluations.values())
+    assert _disable_account_ids(service, records) == []
+
+
+def test_shared_conversation_does_not_excuse_zero_in_other_conversations():
+    service = _audit_service()
+    sequence: list[tuple[int, str, int]] = []
+    for account_id in (7, 8, 9):
+        sequence.extend([(account_id, "conv-bad", 0)] * 8)
+    sequence.extend([(9, "conv-own", 0), (9, "conv-own", 0)])
+    records = _conversation_rows(sequence)
+
+    assert _disable_account_ids(service, records) == [9]
+
+
+def test_two_accounts_zero_in_one_conversation_are_still_isolated():
+    service = _audit_service()
+    records = _conversation_rows(
+        [*([(7, "conv-a", 0)] * 2), *([(8, "conv-a", 0)] * 7)]
+    )
+
+    assert sorted(_disable_account_ids(service, records)) == [7, 8]
+
+
+def test_handoff_grace_keeps_strong_tps_rule():
+    service = _audit_service()
+    records = _conversation_rows([(7, "conv-a", 300), *([(8, "conv-a", 0)] * 3)])
+    for row in records[1:]:
+        row["tps"] = 900
+        row["duration_ms"] = 1100
+        row["output_tokens"] = 900
+
+    evaluations = service._audit_risk_evaluations(records)
+
+    assert evaluations["4"].reasoning_excused == "handoff"
+    assert evaluations["4"].classification.rule_id != "reasoning_zero"
+    assert evaluations["4"].classification.hard is True
+
+
+def test_normalize_record_keeps_conversation_id():
+    service = _audit_service()
+    now = utc_now()
+    item = {"id": "1", "statusCode": 200, "conversationId": " conv-a "}
+
+    with_id = service._normalize_record(item, "1", "2026-12-04", now, {})
+    without_id = service._normalize_record({"id": "2"}, "2", "2026-12-04", now, {})
+
+    assert with_id["conversation_id"] == "conv-a"
+    assert without_id["conversation_id"] == ""
+
+
+def test_short_reply_from_first_account_still_marks_later_account_as_handoff():
+    service = _audit_service()
+    records = _conversation_rows([(7, "conv-a", 0), *([(8, "conv-a", 0)] * 2)])
+    records[0]["output_tokens"] = 1
+
+    evaluations = service._audit_risk_evaluations(records)
+
+    assert evaluations["3"].reasoning_excused == "handoff"
+    assert _disable_account_ids(service, records) == []
+
+
+def _burst(rows: list[dict[str, object]]) -> None:
+    for row in rows:
+        row["tps"] = 900
+        row["duration_ms"] = 1100
+        row["output_tokens"] = 900
+
+
+def test_handoff_excused_zero_reasoning_rows_do_not_count_for_tps_rule():
+    service = _audit_service()
+    records = _conversation_rows([(7, "conv-a", 300), *([(8, "conv-a", 0)] * 3)])
+    _burst(records[1:])
+
+    assert _disable_account_ids(service, records) == []
+
+
+def test_tps_rule_still_applies_to_first_account_and_rows_without_conversation():
+    service = _audit_service()
+    first = _conversation_rows([(7, "conv-a", 0)] * 3)
+    _burst(first)
+    assert _disable_account_ids(service, first) == [7]
+
+    bare = _conversation_rows([(8, "", 0)] * 3)
+    _burst(bare)
+    assert _disable_account_ids(service, bare) == [8]
+
+
+def test_tps_rule_still_applies_to_handoff_rows_with_reasoning():
+    service = _audit_service()
+    records = _conversation_rows([(7, "conv-a", 300), *([(8, "conv-a", 300)] * 3)])
+    _burst(records[1:])
+
+    assert _disable_account_ids(service, records) == [8]
+
+
+def test_tps_exemption_is_scoped_to_the_excused_conversation():
+    service = _audit_service()
+    records = _conversation_rows(
+        [(7, "conv-a", 300), *([(8, "conv-a", 0)] * 2), *([(8, "conv-b", 0)] * 3)]
+    )
+    _burst(records[1:])
+
+    assert _disable_account_ids(service, records) == [8]
