@@ -2711,15 +2711,17 @@ class RequestAuditService:
             )
             conversation_id = str(row.get("conversation_id") or "").strip()
             excused = ""
+            if conversation_id and account_id is not None:
+                # Any row places the account in the conversation, including
+                # failed or short replies that carry no reasoning evidence.
+                conversation_first_account.setdefault(conversation_id, account_id)
             if (
                 conversation_id
                 and applicable
                 and policy.mode == "required"
                 and not has_media
             ):
-                first_account = conversation_first_account.setdefault(
-                    conversation_id, account_id or 0
-                )
+                first_account = conversation_first_account[conversation_id]
                 position_key = (conversation_id, account_id or 0)
                 conversation_account_requests[position_key] += 1
                 if reasoning_detected:

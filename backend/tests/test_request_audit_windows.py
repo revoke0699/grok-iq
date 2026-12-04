@@ -404,3 +404,14 @@ def test_normalize_record_keeps_conversation_id():
 
     assert with_id["conversation_id"] == "conv-a"
     assert without_id["conversation_id"] == ""
+
+
+def test_short_reply_from_first_account_still_marks_later_account_as_handoff():
+    service = _audit_service()
+    records = _conversation_rows([(7, "conv-a", 0), *([(8, "conv-a", 0)] * 2)])
+    records[0]["output_tokens"] = 1
+
+    evaluations = service._audit_risk_evaluations(records)
+
+    assert evaluations["3"].reasoning_excused == "handoff"
+    assert _disable_account_ids(service, records) == []
