@@ -370,6 +370,9 @@ class RequestAuditRecord(Base):
     tps: Mapped[float | None] = mapped_column(Float)
     risk_level: Mapped[str] = mapped_column(String(24), default="normal", nullable=False)
     risk_reasons: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
+    # Client conversation identifier reported by grok2api; empty when the
+    # client sends none or the upstream build does not expose it.
+    conversation_id: Mapped[str] = mapped_column(String(128), default="", nullable=False)
     raw: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
     created_at: Mapped[datetime] = mapped_column(AppDateTime(), nullable=False)
     fetched_at: Mapped[datetime] = mapped_column(AppDateTime(), default=utc_now, nullable=False)

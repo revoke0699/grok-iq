@@ -269,6 +269,11 @@ COMPATIBILITY_COLUMNS = {
             "ALTER TABLE request_audit_records ADD COLUMN error_code "
             "VARCHAR(120) NOT NULL DEFAULT ''",
         ),
+        (
+            "conversation_id",
+            "ALTER TABLE request_audit_records ADD COLUMN conversation_id "
+            "VARCHAR(128) NOT NULL DEFAULT ''",
+        ),
     ],
     "request_audit_account_verifications": [
         (
