@@ -30,5 +30,6 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    with op.batch_alter_table("request_audit_records") as batch_op:
-        batch_op.drop_column("conversation_id")
+    # Plain DROP COLUMN: a batch table rebuild would cascade-delete the
+    # verification rows that reference request_audit_records.
+    op.drop_column("request_audit_records", "conversation_id")
