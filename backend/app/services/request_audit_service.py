@@ -1023,6 +1023,10 @@ class RequestAuditService:
                     and evaluation.reasoning_streak < evaluation.reasoning_min_count
                 ):
                     continue
+                if rule.audit_action_mode == "tps_only" and evaluation.reasoning_excused:
+                    # A zero-reasoning reply is emitted in one burst, so its
+                    # TPS is the same artifact the exemption already covers.
+                    continue
                 rows_by_rule[rule.id].append((row, evaluation))
 
             matched: list[dict[str, Any]] = []

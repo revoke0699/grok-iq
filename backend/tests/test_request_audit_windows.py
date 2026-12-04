@@ -415,3 +415,47 @@ def test_short_reply_from_first_account_still_marks_later_account_as_handoff():
 
     assert evaluations["3"].reasoning_excused == "handoff"
     assert _disable_account_ids(service, records) == []
+
+
+def _burst(rows: list[dict[str, object]]) -> None:
+    for row in rows:
+        row["tps"] = 900
+        row["duration_ms"] = 1100
+        row["output_tokens"] = 900
+
+
+def test_handoff_excused_zero_reasoning_rows_do_not_count_for_tps_rule():
+    service = _audit_service()
+    records = _conversation_rows([(7, "conv-a", 300), *([(8, "conv-a", 0)] * 3)])
+    _burst(records[1:])
+
+    assert _disable_account_ids(service, records) == []
+
+
+def test_tps_rule_still_applies_to_first_account_and_rows_without_conversation():
+    service = _audit_service()
+    first = _conversation_rows([(7, "conv-a", 0)] * 3)
+    _burst(first)
+    assert _disable_account_ids(service, first) == [7]
+
+    bare = _conversation_rows([(8, "", 0)] * 3)
+    _burst(bare)
+    assert _disable_account_ids(service, bare) == [8]
+
+
+def test_tps_rule_still_applies_to_handoff_rows_with_reasoning():
+    service = _audit_service()
+    records = _conversation_rows([(7, "conv-a", 300), *([(8, "conv-a", 300)] * 3)])
+    _burst(records[1:])
+
+    assert _disable_account_ids(service, records) == [8]
+
+
+def test_tps_exemption_is_scoped_to_the_excused_conversation():
+    service = _audit_service()
+    records = _conversation_rows(
+        [(7, "conv-a", 300), *([(8, "conv-a", 0)] * 2), *([(8, "conv-b", 0)] * 3)]
+    )
+    _burst(records[1:])
+
+    assert _disable_account_ids(service, records) == [8]
